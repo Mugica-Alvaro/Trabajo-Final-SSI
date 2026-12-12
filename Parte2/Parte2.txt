@@ -1,0 +1,124 @@
+Memoria del análisis y explotación de smtp2.64.bin
+1. Identificar el binario
+bash
+file smtp2.64.bin
+readelf -lW smtp2.64.bin | grep -E "GNU_STACK|RELRO"
+
+file indica que es un ELF de 64 bits, x86-64, estático y no stripeado. Que sea estático significa que las direcciones de las funciones son fijas y no cambian entre ejecuciones. Que no esté stripeado significa que conserva los nombres de las funciones, lo que facilita el análisis. readelf -lW muestra que la pila es RW (no ejecutable), pero eso no impide saltar a código que ya existe en el binario, que es lo que hacemos.
+
+2. Localizar las funciones
+bash
+readelf -sW smtp2.64.bin | grep FUNC | grep GLOBAL
+readelf -sW smtp2.64.bin | grep execute_cmd
+
+La tabla de símbolos lista las funciones con su dirección y tamaño. Para separar las del programa de las de la libc, nos fijamos en los nombres (las de la libc tienen prefijos como _IO_, __libc_, _nl_) y en la dirección (las del programa están en 0x4016xx–0x401bxx). Las funciones relevantes son:
+
+Función	Dirección	Tamaño	Papel
+main	0x401b9c	28	Llama a start_smtp
+start_smtp	0x401792	1012	Bucle que lee y procesa los comandos
+read_data	0x4016ec	166	Lee el cuerpo tras DATA. Aquí está el fallo
+execute_cmd	0x401b86	22	Llama a system("/bin/sh"). Es el destino
+
+execute_cmd nos lo dio el enunciado; read_data lo encontramos nosotros con el mismo método.
+
+3. Entender el protocolo
+
+Probamos el servidor a mano con ./smtp2.64.bin y escribiendo cada comando en una línea:
+
+EHLO
+MAIL FROM: <a@b.c>
+RCPT TO: <d@e.f>
+DATA
+hola
+.
+QUIT
+
+Así descubrimos el formato exacto. EHLO va sin argumentos, y MAIL FROM:  y RCPT TO:  necesitan el espacio tras los dos puntos. Tras DATA el servidor responde 354 go ahead y entra en read_data. Las cadenas del programa se ven con strings, y el servidor pasa cada línea a mayúsculas antes de compararla.
+
+4. Desensamblar read_data
+bash
+objdump -d --no-show-raw-insn smtp2.64.bin --start-address=0x4016ec --stop-address=0x401792
+
+Lo que importa de la función:
+
+Prólogo (push %rbp, mov %rsp,%rbp, sub $0x180,%rsp): reserva 384 bytes para un buffer local, en rbp-0x180.
+fgets(buf, 0xff): lee una línea de hasta 255 bytes. Esa lectura es segura.
+Comparaciones con "." y ".\n" (strcmp): si la entrada coincide, la función termina.
+scanf("%s", buf) dentro de un bucle: lee palabras sin límite de ancho y las escribe en el buffer. Aquí está la vulnerabilidad.
+Final (nop, leave, ret): leave restaura rbp desde la pila y ret salta a la dirección de retorno.
+
+Para comprobar que el segundo argumento de scanf es el buffer y el primero el formato, miramos las seis instrucciones anteriores a la llamada:
+
+bash
+objdump -d --no-show-raw-insn smtp2.64.bin | grep -B6 "scanf"
+
+Y para confirmar el formato, la dirección 0x497015 contiene %s:
+
+bash
+objdump -s --start-address=0x497015 --stop-address=0x497020 smtp2.64.bin
+5. Calcular el offset
+
+El buffer ocupa 384 bytes y, por encima, está el rbp guardado (8 bytes). Luego viene la dirección de retorno. Por tanto, el offset es 384 + 8 = 392 bytes.
+
+Lo comprobamos con gdb, enviando "." + \0 seguido de 390 A y 8 B:
+
+bash
+gdb -batch -ex run -ex 'info registers rsp rbp rip' -ex 'x/2gx $rsp' --args ./smtp2.64.bin < input.bin
+
+En el fallo, rsp apuntaba a 0x4242424242424242, que es la posición de la dirección de retorno. Eso confirmó el offset.
+
+Después probamos un valor canónico (0x424242424242) y gdb paró en rip = 0x424242424242. Eso confirmó que ret salta a la dirección que escribimos. 0x4242424242424242 no es canónica en x86-64, por eso fallaba antes de saltar.
+
+6. Por qué el payload empieza por "." + \0
+
+read_data sale del bucle cuando strcmp(buf, ".") == 0. strcmp se detiene en el primer nulo. Con "." seguido de \0, la comparación da igual aunque después haya más bytes. scanf escribe todo el token (overflow incluido), pero la comparación termina el bucle y llegamos al ret.
+
+Sin ese token, el bucle seguiría pidiendo palabras y nunca llegaría al ret.
+
+7. La cadena de saltos y el gadget
+
+Sin el gadget, el payload es "." + \0 + 390×A + 0x401b86. Con él es ... + 0x401016 + 0x401b86.
+
+Probamos la versión sin gadget con gdb y el fallo ocurre en do_system, en una instrucción movaps, con rsp % 16 = 8. system() necesita que rsp esté alineado a 16 bytes al ejecutar esa instrucción, así que sin el gadget falla. El gadget es el ret de _init (0x401016). Al ejecutarlo, consume 8 bytes de la pila y cambia la alineación, y entonces system() funciona.
+
+Con el gadget, execute_cmd ejecuta system("/bin/sh"), y la shell arranca.
+
+Nota: el enunciado dice /bin/bash, pero el binario llama a /bin/sh. Lo anotamos porque es una diferencia real del programa.
+
+8. Por qué hay una pausa antes del comando
+
+scanf lee del socket por bloques y guarda lo que sobra en su buffer interno de stdio. Si enviamos el payload y el comando juntos, scanf consume también el comando, la shell se queda sin entrada y sale. Por eso el exploit espera un segundo entre el payload y el comando.
+
+9. Probar en local
+
+Preparamos un entorno simulando el servidor del profesor:
+
+bash
+sudo mkdir -p /flag && echo "FLAG{prueba_local}" | sudo tee /flag/flag.txt
+socat TCP-LISTEN:9999,reuseaddr,fork EXEC:./smtp2.64.bin
+python3 exploit.py 127.0.0.1 9999
+
+socat escucha en el puerto y, por cada conexión, lanza el binario con el socket como entrada y salida. El exploit envía los mensajes por TCP y la shell ejecuta el cat. La flag de prueba apareció en la salida.
+
+10. Probar contra el servidor del profesor
+
+La IP 10.6.31.40 es privada, así que desde casa no es accesible. Nos conectamos a la máquina dummy por SSH (ssh -p 42001 dummy@10.6.31.13), que está en la misma red, y ejecutamos desde allí:
+
+bash
+python3 exploit.py 10.6.31.40 4213
+
+Las respuestas SMTP llegaron bien (250, 354 go ahead) y el echo HOLA apareció en la salida, así que la shell remota funciona.
+
+Con cat /flag/flag.txt no salió nada. Listamos la carpeta de trabajo del servidor con ls y apareció ssi13_flag.txt. El directorio /flag no existe en ese servidor: la shell remota está en la carpeta donde está el binario.
+
+La flag remota está en ssi13_flag.txt, y el último comando del exploit debe ser:
+
+cat ssi13_flag.txt
+Errores que corregimos por el camino
+Dije que enviar 500 A provocaría un crash; no era seguro, porque sin "." el bucle no termina.
+Dije que el gadget probablemente no era necesario; las pruebas demostraron que sí lo es.
+Dije que scanf lee "una línea"; en realidad lee una palabra, hasta un espacio o salto de línea.
+Describí fgets como la lectura que descarta la línea; en realidad la compara con "." antes de pasar al scanf.
+Versión final del exploit
+
+El exploit mínimo tiene la secuencia SMTP, el payload con el gadget y execute_cmd, una pausa, y el comando de la flag. Lo que queda por cambiar es la ruta en el último cat: en el servidor remoto es ssi13_flag.txt, no /flag/flag.txt.
