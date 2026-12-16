@@ -1,7 +1,6 @@
-# Trabajo Final SSI
+# Trabajo Final Seguridad en Sistemas Informaticos
 
 **Álvaro Múgica García y Javier Ignacio Erdozain — Grupo 13**
-
 
 ## Parte 1 — Un gestor de biblioteca con buffer overflow
 
@@ -188,24 +187,23 @@ $ cat ssi13_flag.txt
 trabajo{ce2fb2852693ab1b55892a8ef4ea2697}
 ```
 
-
 ## Parte 3 — El exploit como módulo de Metasploit
 
 ### Planteamiento: qué hay que montar y por qué
 
 Lo que pedía el enunciado era coger el exploit de la Parte 2 y empaquetarlo como un módulo de Metasploit compatible con **cualquier payload** (en particular, Meterpreter).
 
-Aquí nos tocó meternos de lleno en terreno completamente nuevo: no habíamos tocado nunca Metasploit, no sabíamos qué era Meterpreter ni cómo se estructuraba un módulo de explotación, y palabras como *payload*, *mixin* o *command stager* no nos decían nada al principio. Así que tiramos directamente de **herramientas de IA** para que nos explicasen qué eran todas esas piezas y cómo encajaban entre sí, y a partir de ahí fuimos quedándonos con lo que de verdad necesitábamos aplicar en nuestro proyecto:
+Aquí nos tocó meternos de lleno en terreno completamente nuevo: no habíamos tocado nunca Metasploit, no sabíamos qué era Meterpreter ni cómo se estructuraba un módulo de explotación, y palabras como *payload*, *mixin* o *command stager* no nos decían nada al principio. Así que tiramos directamente de **herramientas de IA** para que nos explicasen qué eran todas esas piezas y cómo encajaban entre sí, y a partir de ahí fuimos quedándonos con lo que de verdad necesitábamos aplicar en nuestro proyecto. Lo mas relevante que aprendimos fue:
 
-- **Qué es un módulo de Metasploit y por qué separa exploit y payload.** Un módulo divide en dos cosas lo que en nuestro exploit de la Parte 2 iba todo junto: por un lado el **exploit**, específico de este binario (el diálogo SMTP y el desbordamiento con offset 392), y por otro el **payload**, que es lo que se ejecuta una vez dentro y que elige quien usa el módulo con `set PAYLOAD`. En nuestro código, por tanto, solo tocamos la parte del exploit: la elección del payload queda del lado del usuario, y el mismo módulo sirve para una shell inversa, un *bind* o una sesión Meterpreter sin cambiar una línea.
+- **Qué es un módulo de Metasploit y por qué separa exploit y payload**
 
-- **Qué es Meterpreter.** Es básicamente un agente que se ejecuta en la víctima y ofrece una shell interactiva mucho más potente que una `/bin/sh` cruda: shell interactiva, subir y bajar ficheros, información del sistema, migración de procesos, etc. Como nuestra víctima es Linux x64, encaja con `linux/x64/meterpreter/reverse_tcp`. En el módulo lo conectamos declarando `Platform => 'linux'` y `Arch => [ARCH_X64]`, que es lo que le dice a Metasploit qué *payloads* son compatibles y por qué nos ofrece Meterpreter.
+- **Qué es Meterpreter** 
 
-- **Qué es CmdStager y por qué nos hacía falta.** Este fue el concepto que más nos costó pillar. Nuestra vulnerabilidad, por el NX, no nos da "ejecución de código arbitrario": lo que nos da es una `/bin/sh` conectada al socket, es decir, **ejecución de comandos**. Meterpreter, en cambio, es un ELF nativo. El **CmdStager** es el puente entre las dos cosas: coge el ELF del payload, lo **trocea en una serie de comandos de shell** y los envía en orden a la víctima, que así reconstruye el binario en `/tmp`, le da permisos y lo lanza. Elegimos la variante `printf`, que vuelca el binario byte a byte con comandos del estilo `printf '\x7f\x45...' >> /tmp/XXXX`, porque no depende de que la víctima tenga `wget` o `curl` ni de que haya red saliente, justo lo que pide el enunciado sobre "no depender de configuraciones particulares del entorno".
+- **Qué es CmdStager y por qué nos hacía falta** 
 
 Con esto claro, el módulo en Ruby nos acabó quedando básicamente como el exploit de la Parte 2 traducido, enganchado a las piezas que nos da el framework: hereda de `Msf::Exploit::Remote` y usa los *mixins* `Tcp` (para el socket) y `CmdStager` (para el puente anterior); define un *target* con las tres direcciones clave de la Parte 2 (offset 392, gadget `ret` `0x401016` y `execute_cmd` `0x401b86`); su método `exploit` abre la conexión, reproduce el mismo diálogo SMTP, envía el desbordamiento y, con la `/bin/sh` activa, llama a `execute_cmdstager(flavor: :printf)` para que el stager haga su trabajo; y `execute_command(cmd)` queda como un simple `sock.put(cmd + "\n")`, que es el "gancho" por el que el stager cuela cada fragmento a nuestra shell.
 
-Al pasar el diálogo SMTP a Ruby nos topamos con un detalle que nos trajo un rato de cabeza: Ruby tiende a cerrar las líneas con `"\r\n"` en muchas funciones de red, pero el binario compara con `strcmp` contra cadenas terminadas en `"\n"`. El `\r` sobrante rompía la comparación y el `DATA` no se reconocía; en cuanto nos dimos cuenta, bastó con forzar `"\n"` a pelo.
+Al pasar el diálogo SMTP a Ruby nos topamos con un detalle que nos trajo un rato de cabeza: Ruby tiende a cerrar las líneas con `"\r\n"` en muchas funciones de red, pero el binario compara con `strcmp` contra cadenas terminadas en `"\n"`. El `\r` sobrante rompía la comparación y el `DATA` no se reconocía; en cuanto nos dimos cuenta, bastó con forzar `"\n"` directamente
 
 ### El módulo funcionando contra una copia local
 
@@ -226,13 +224,13 @@ Meterpreter  : x64/linux
 
 ## Final: dificultades, conclusiones y aprendizaje
 
-Este trabajo no nos ha parecido difícil por la idea general —hacer un *ret2win* o un *ret2func* se entiende enseguida—, sino por los **pequeños detalles del entorno de ejecución** que no se ven hasta que te los encuentras. En la Parte 2 fueron varios: el truco de `"."+\x00`, al que llegamos leyendo cómo se comporta `strcmp`, para poder salir del bucle y a la vez desbordar la pila; la alineación de pila a 16 bytes de la ABI de AMD64, que nos obligó a meter un gadget `ret` para que `movaps` dejara de reventar a `system`; el buffer de stdio de `scanf` que se "comía" el primer comando y nos dejaba la shell ciega hasta que metimos un `sleep`; el `recv` colgado hasta que pusimos un timeout; y por último que la ruta de la flag no era la que decía el guion, así que hubo que localizarla con un `ls` sobre la propia shell. En la Parte 3, el detalle más molesto fue el `\r\n` con el que Ruby cierra sus líneas por defecto y que rompía el `strcmp` del `DATA`; una vez identificado, la solución era una sola letra.
+Este trabajo no nos ha parecido difícil por la idea general de hacer buffer overflow, sino por los **pequeños detalles del entorno de ejecución** que no se ven hasta que te los encuentras. En la Parte 2 fueron varios: el truco de `"."+\x00`, al que llegamos leyendo cómo se comporta `strcmp`, para poder salir del bucle y a la vez desbordar la pila; la alineación de pila a 16 bytes de la ABI de AMD64, que nos obligó a meter un gadget `ret` para que `movaps` dejara de reventar a `system`; el buffer de stdio de `scanf` que se "comía" el primer comando y nos dejaba la shell ciega hasta que metimos un `sleep`; el `recv` colgado hasta que pusimos un timeout; y por último que la ruta de la flag no era la que decía el guion, así que hubo que localizarla con un `ls` sobre la propia shell. En la Parte 3, el detalle más molesto fue el `\r\n` con el que Ruby cierra sus líneas por defecto y que rompía el `strcmp` del `DATA`; una vez identificado, la solución era una sola letra.
 
-La Parte 1, en cambio, fue con mucha diferencia la más sencilla de las tres, por una razón bastante obvia: la vulnerabilidad y la función `win()` las habíamos introducido nosotros mismos, así que sabíamos perfectamente qué atacar, dónde estaba y cómo llegar a ello. Pero, aun siendo sencilla, nos vino muy bien para asentar el concepto de buffer overflow en un escenario controlado —cómo se pisa la dirección de retorno, cómo se calcula un *offset* leyendo el prólogo, cómo se salta a una función concreta—. Cuando después tocó la Parte 2 y la 3, donde íbamos **a ciegas sobre un binario que no era nuestro**, no empezábamos de cero: ya sabíamos **qué teníamos que buscar, dónde buscarlo y cómo encajarlo**, aunque hubiera que adaptar cada paso al escenario real.
+La Parte 1, en cambio, fue con mucha diferencia la más sencilla de las tres, por una razón bastante obvia: la vulnerabilidad y la función `win()` las habíamos introducido nosotros mismos, así que sabíamos perfectamente qué atacar, dónde estaba y cómo llegar a ello. Pero, aún siendo sencilla, nos vino muy bien para asentar el concepto de buffer overflow en un escenario controlado. Cuando después tocó la Parte 2 y la 3, donde íbamos **a ciegas sobre un binario que no era nuestro**, no empezábamos de cero: ya sabíamos **qué teníamos que buscar, dónde buscarlo y cómo encajarlo**, aunque hubiera que adaptar cada paso al escenario real.
 
 De la Parte 2 a la Parte 3, en cambio, el salto de dificultad fue **exponencial**. Pasamos de un exploit en Python que teníamos totalmente bajo control —y donde cada línea era código propio— a trabajar dentro de un framework de terceros con sus *mixins*, su separación entre exploit y payload y su forma particular de entregar el ELF con el *command stager*. Nos costó tanto que acabamos completando el módulo **muy cerca de la fecha límite de entrega del proyecto**, pero precisamente por el esfuerzo que exigió salimos de esta parte con una idea bastante clara de qué es Metasploit, cómo se piensa un módulo de explotación, cómo encajan los *payloads*, qué es Meterpreter y qué hueco cubre el *command stager* cuando la vulnerabilidad no te da más que ejecución de comandos. El módulo quedó validado en una instalación limpia de Metasploit con una sesión Meterpreter completa, que es lo que el guion pide explícitamente.
 
 **Nunca habíamos hecho prácticamente nada parecido a esto**. Muchas de las ideas que aparecen a lo largo del trabajo nos han pillado de nuevas, y varias nos han costado bastante acabar de entender bien. Hubo momentos en los que leíamos y releíamos el desensamblado o la documentación sin sacar nada en claro hasta la tercera o la cuarta pasada. Precisamente por eso creemos que esta dificultad nos ha servido. Hemos tenido que repetir muchas pruebas que no salían a la primera y detenernos a entender detalles que al principio nos parecían caprichosos (la alineación, el `strcmp` con `\0`, el stager, el `\r\n`...), pero cada vez que una pieza encajaba sentíamos que **entendíamos algo nuevo de verdad**, no que marcábamos una casilla. Salimos del trabajo con una idea mucho más práctica y real de cómo funcionan la pila y el flujo de control de un programa, con algo de intuición sobre cómo se piensan los exploits reales y, sobre todo, con bastantes más ganas de seguir metiéndonos en este mundillo de las que teníamos al empezar.
 
-En conjunto, ha sido lo más exigente y completo que hemos hecho hasta ahora en la asignatura y, al mismo tiempo, lo que más sensación de haber aprendido conceptos útiles y de verdad nos deja
+En conjunto, ha sido lo más exigente y completo que hemos hecho hasta ahora en la asignatura y, al mismo tiempo, lo que más sensación de haber aprendido conceptos útiles y de verdad nos deja.
 
